@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gift Card Redeemer (giftcards.com)
 // @namespace    gc-redeemer
-// @version      1.5.11
+// @version      1.5.12
 // @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail, auto-fill the Visa registration form, and collect Visa/eGift card data into a TSV download. You solve the CAPTCHA manually.
 // @match        *://mail.google.com/*
 // @match        *://*.giftcards.com/*
@@ -309,7 +309,7 @@
   ];
   const SETTING_FIELDS = [
     ['openInterval', 'Delay between opening links (seconds)', 'text', '5'],
-    ['redeemType', 'Redeem type', 'select', 'all', [['all', 'all'], ['visa', 'visa'], ['egift', '$10 egift']]],
+    ['redeemType', 'Redeem type', 'select', 'all', [['all', 'all'], ['visa', 'visa'], ['egift', '$10 egift'], ['target', 'target giftcard']]],
     ['onlyIndex', 'Only redeem #', 'text', '', null, 'Within the selected redeem type: 1 = first card; 5-9 = cards 5 through 9; blank = redeem all selected cards.'],
     ['sequenceMode', 'Sequence mode (one at a time)', 'check', false],
     ['debugMode', 'Debug mode (verbose logs)', 'check', false],
@@ -401,6 +401,7 @@
       let sib = el.previousElementSibling;
       while (sib) {
         const text = (sib.textContent || '').toLowerCase();
+        if (text.includes('target egift') || text.includes('target giftcard')) return 'target';
         if (text.includes('visa')) return 'visa';
         if (text.includes('giftcards.com egift') || text.includes('one4all') || text.includes('egift')) return 'egift';
         sib = sib.previousElementSibling;
@@ -413,6 +414,7 @@
     const v = String(raw || '').trim().toLowerCase();
     if (!v || v === 'all') return 'all';
     if (v === 'visa') return 'visa';
+    if (['target', 'target giftcard', 'target egift'].includes(v)) return 'target';
     if (['egift', 'e-gift', '$10 egift', '10 egift', 'giftcards', 'giftcards.com', 'giftcard', 'one4all'].includes(v)) return 'egift';
     return null;
   }
@@ -740,7 +742,7 @@
     }
     const withOrder = items.filter((i) => i.order).length;
     debug(`${withOrder}/${items.length} link(s) have an order number`);
-    debug(`types: ${items.filter((i) => i.type === 'visa').length} visa, ${items.filter((i) => i.type === 'egift').length} egift`);
+    debug(`types: ${items.filter((i) => i.type === 'visa').length} visa, ${items.filter((i) => i.type === 'egift').length} egift, ${items.filter((i) => i.type === 'target').length} target`);
 
     let selected = items;
     const redeemType = normalizeRedeemType(profile.redeemType);
@@ -1080,6 +1082,7 @@
   }
 
   async function handleCardPage() {
+    if (hasTargetCardValue()) return handleTargetCardPage();
     debug('issued-card page detected, waiting for card values…');
     const numEl = await waitFor('span#cardNumber2', 25000);
     if (!numEl) { log('ERROR: span#cardNumber2 never appeared'); return; }
@@ -1121,6 +1124,32 @@
     }
   }
 
+  function targetDetailValue(label) {
+    const rows = [...document.querySelectorAll('.cardInfo .showDetails p')];
+    const row = rows.find((p) => normalizedText(p).startsWith(label));
+    const span = row ? row.querySelector('span') : null;
+    return span ? span.innerText.trim() : '';
+  }
+
+  async function handleTargetCardPage() {
+    debug('Target giftcard info page detected, waiting for card values…');
+    const numEl = await waitFor('.cardInfo #cardNumber2', 25000) || await waitFor('span#cardNumber2', 5000);
+    if (!numEl || !numEl.innerText.trim()) { log('ERROR: Target GiftCard number never appeared'); return; }
+    await sleep(800); // let amount/access number render
+    const cardNumber = numEl.innerText.trim();
+    const amount = targetDetailValue('amount');
+    const accessNumber = targetDetailValue('access number');
+    const saved = await saveCollectedCard({ cardNumber, pin: accessNumber, balance: amount, type: 'target' });
+    if (!saved) return;
+    if (saved.existing) {
+      log('Target giftcard re-collected (already redeemed before):', saved.masked + saved.orderTag);
+      toast(`Target giftcard re-collected (already redeemed). Total: ${countCards()}.`, 7000);
+    } else {
+      log('Target giftcard saved (first redeem):', saved.masked + saved.orderTag);
+      toast(`Target giftcard saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
+    }
+  }
+
   async function routeActivationspot() {
     // The same domain hosts the registration form, the issued-card page,
     // and an eGift interstitial — whichever marker appears first decides
@@ -1138,6 +1167,11 @@
   function hasEgiftCardValue() {
     const el = document.querySelector('.showCardInfo #cardNumber') || document.querySelector('#cardNumber');
     return !!(el && el.innerText && el.innerText.trim());
+  }
+  function hasTargetCardValue() {
+    const el = document.querySelector('.cardInfo #cardNumber2');
+    const details = document.querySelector('.cardInfo .showDetails');
+    return !!(el && el.innerText && el.innerText.trim() && details && normalizedText(details).includes('access number'));
   }
   function clickViewEgiftButton(btn) {
     try { btn.scrollIntoView({ block: 'center' }); } catch (e) {}
@@ -1162,6 +1196,10 @@
     let viewAttempts = 0;
     let lastViewClickAt = 0;
     while (Date.now() < deadline) {
+      if (hasTargetCardValue()) {
+        log('Target giftcard info page detected');
+        return handleTargetCardPage();
+      }
       if (document.querySelector('span#cardNumber2')) {
         log('card detail page detected');
         return handleCardPage();
