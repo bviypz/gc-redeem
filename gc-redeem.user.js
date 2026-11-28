@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gift Card Redeemer (giftcards.com)
 // @namespace    gc-redeemer
-// @version      1.5.9
+// @version      1.5.10
 // @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail, auto-fill the Visa registration form, and collect Visa/eGift card data into a TSV download. You solve the CAPTCHA manually.
 // @match        *://mail.google.com/*
 // @match        *://*.giftcards.com/*
@@ -311,6 +311,7 @@
     ['openInterval', 'Delay between opening links (seconds)', 'text', '5'],
     ['redeemType', 'Redeem type', 'select', 'all', [['all', 'all'], ['visa', 'visa'], ['egift', '$10 egift']]],
     ['onlyIndex', 'Only redeem #', 'text', '', null, 'For testing one card only: 1 = first card in the selected redeem type; blank = redeem all selected cards.'],
+    ['sequenceMode', 'Sequence mode (one at a time)', 'check', false],
     ['debugMode', 'Debug mode (verbose logs)', 'check', false],
   ];
   const ALL_FIELDS = [...PROFILE_FIELDS, ...SETTING_FIELDS];
@@ -606,6 +607,31 @@
 
   /* ---------------- Gmail: open every redeem link ---------------- */
 
+  // Sequence mode: wait until the just-opened card has been captured into
+  // Tampermonkey storage before opening the next Gmail link.
+  async function waitForCardCaptured(order, openedAt) {
+    const deadline = Date.now() + 30 * 60 * 1000;
+    let lastLog = 0;
+    while (Date.now() < deadline) {
+      const rows = GM_listValues()
+        .filter((k) => k.startsWith(CARD_PREFIX))
+        .map((k) => GM_getValue(k))
+        .filter(Boolean);
+      const hit = rows.find((r) => {
+        const ts = Date.parse(r.collectedAt || '') || r.ts || 0;
+        if (ts < openedAt) return false;
+        return !order || r.order === order || !r.order;
+      });
+      if (hit) return hit;
+      if (Date.now() - lastLog > 30000) {
+        debug('sequence mode: still waiting for card capture…');
+        lastLog = Date.now();
+      }
+      await sleep(2000);
+    }
+    return null;
+  }
+
   async function startRedeem() {
     allowLogBox();
     if (!location.hostname.includes('mail.google.com')) {
@@ -682,9 +708,13 @@
 
     const iv = parseFloat(profile.openInterval);
     const delaySec = isFinite(iv) && iv > 0 ? iv : 5;
-    log(`opening ${selected.length} link(s), one every ${delaySec}s`);
+    const sequenceMode = profile.sequenceMode === true;
+    log(sequenceMode
+      ? `opening ${selected.length} link(s) in sequence mode`
+      : `opening ${selected.length} link(s), one every ${delaySec}s`);
     toast(`Opening ${selected.length} gift card link(s)…`);
-    for (const { href, order, type } of selected) {
+    for (let idx = 0; idx < selected.length; idx++) {
+      const { href, order, type } = selected[idx];
       const lid = lineItemIdFromUrl(href);
       if (lid && order) {
         try { GM_setValue('gc_order_' + lid, order); } catch (e) {}
@@ -693,8 +723,22 @@
         debug('order found but no lineItemId in href, cannot map:', href.slice(0, 120));
       }
       pushPendingOrder(order, lid);
+      const openedAt = Date.now();
       GM_openInTab(href, { active: false, insert: true, setParent: true });
-      await sleep(delaySec * 1000);
+      if (sequenceMode) {
+        log(`sequence mode: waiting for card ${idx + 1}/${selected.length} to be captured…`);
+        const captured = await waitForCardCaptured(order, openedAt);
+        if (!captured) {
+          log(`ERROR: sequence mode timed out waiting for card ${idx + 1}/${selected.length}; stopping`);
+          toast('Sequence mode timed out waiting for card capture; stopped.');
+          setTimeout(hideLogBox, 4000);
+          return;
+        }
+        log(`sequence mode: card ${idx + 1}/${selected.length} captured`);
+        if (idx < selected.length - 1) await sleep(delaySec * 1000);
+      } else {
+        await sleep(delaySec * 1000);
+      }
     }
     log(`done — opened ${selected.length} link(s); solve the CAPTCHA in each tab`);
     setTimeout(hideLogBox, 4000);
@@ -803,17 +847,11 @@
         }
         if (capturedClaim.blocked && capturedClaim.url) {
           log('popup was blocked by the browser; opening registration URL ourselves');
-          let url = capturedClaim.url;
-          if (orderNumber) {
-            // Tag the order onto the URL so the new tab can read it directly,
-            // even if the page redirects on load (defeats URL-hash lookup).
-            try {
-              const u = new URL(url);
-              u.searchParams.set('gc_order', orderNumber);
-              url = u.toString();
-            } catch (e) {}
-          }
-          GM_openInTab(url, { active: false, insert: true, setParent: true });
+          // Open the captured URL exactly as the site produced it. Adding
+          // our own query params can make strict activationspot endpoints
+          // reject the request; order handoff now uses stored URL keys and
+          // the pending-order queue instead.
+          GM_openInTab(capturedClaim.url, { active: false, insert: true, setParent: true });
           outcome = 'opened-by-us';
         } else {
           log('site opened the registration tab natively');
@@ -836,9 +874,9 @@
       return; // never close on failure
     }
     if (outcome === 'opened-by-us') {
-      // Child carries gc_order in its own URL; no opener handoff needed.
+      // Child resolves the order from stored URL keys / pending queue.
       log('done — closing this tab in 5s');
-      scheduleClose(5000, 'blocked popup reopened with order in URL');
+      scheduleClose(5000, 'blocked popup reopened');
     } else {
       // 'opened-native': the message listener above closes this tab 2s after
       // the child asks for the order. Backstop in case it never asks.
