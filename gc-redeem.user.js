@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gift Card Redeemer (giftcards.com)
 // @namespace    gc-redeemer
-// @version      1.5.12
+// @version      1.5.13
 // @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail, auto-fill the Visa registration form, and collect Visa/eGift card data into a TSV download. You solve the CAPTCHA manually.
 // @match        *://mail.google.com/*
 // @match        *://*.giftcards.com/*
@@ -393,21 +393,33 @@
     }
     return '';
   }
-  // Classify a Gmail redeem link by the product text preceding its button.
-  // Unknown layouts fall back to the legacy Visa flow.
+  // Classify a Gmail redeem link by the nearest product keyword before
+  // its button in document order. Unknown layouts fall back to Visa.
   function findGiftType(anchor) {
-    let el = anchor;
-    for (let depth = 0; depth < 15 && el; depth++) {
-      let sib = el.previousElementSibling;
-      while (sib) {
-        const text = (sib.textContent || '').toLowerCase();
-        if (text.includes('target egift') || text.includes('target giftcard')) return 'target';
-        if (text.includes('visa')) return 'visa';
-        if (text.includes('giftcards.com egift') || text.includes('one4all') || text.includes('egift')) return 'egift';
-        sib = sib.previousElementSibling;
+    try {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      const parts = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        if (anchor.contains(node)) break;
+        parts.push(node.textContent || '');
       }
-      el = el.parentElement;
-    }
+      const text = parts.join(' ').toLowerCase().replace(/\s+/g, ' ');
+      const targetIdx = Math.max(text.lastIndexOf('target egift'), text.lastIndexOf('target giftcard'));
+      const visaIdx = text.lastIndexOf('visa');
+      const withoutTarget = text.replace(/target egift/g, ' ').replace(/target giftcard/g, ' ');
+      const egiftIdx = Math.max(
+        withoutTarget.lastIndexOf('one4all'),
+        withoutTarget.lastIndexOf('giftcards.com egift'),
+        withoutTarget.lastIndexOf('egift')
+      );
+      const best = Math.max(targetIdx, visaIdx, egiftIdx);
+      if (best >= 0) {
+        if (best === targetIdx) return 'target';
+        if (best === visaIdx) return 'visa';
+        return 'egift';
+      }
+    } catch (e) {}
     return 'visa';
   }
   function normalizeRedeemType(raw) {
