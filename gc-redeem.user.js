@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gift Card Redeemer (giftcards.com)
 // @namespace    gc-redeemer
-// @version      1.5.8
-// @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail and auto-fill the Visa registration form. You solve the CAPTCHA manually, then collect card numbers into a TSV download.
+// @version      1.5.9
+// @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail, auto-fill the Visa registration form, and collect Visa/eGift card data into a TSV download. You solve the CAPTCHA manually.
 // @match        *://mail.google.com/*
 // @match        *://*.giftcards.com/*
 // @match        *://*.activationspot.com/*
@@ -222,6 +222,45 @@
     });
   }
 
+  function normalizedText(el) {
+    return ((el.innerText || el.value || '').replace(/\s+/g, ' ').trim().toLowerCase());
+  }
+  function isUsableClickable(el) {
+    if (!el || el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  // Giftcards.com eGift pages use a dedicated redeem-button class for the
+  // claim step; prefer it, then fall back to the generic text lookup.
+  function findClaimButtonNow() {
+    const direct = [...document.querySelectorAll('button.redeem-button')]
+      .find((el) => isUsableClickable(el) && normalizedText(el).includes('claim your gift'));
+    if (direct) return direct;
+    return [...document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')]
+      .find((el) => isUsableClickable(el) && normalizedText(el) === 'claim your gift') || null;
+  }
+  function findClaimButton(timeout = 25000) {
+    const now = findClaimButtonNow();
+    if (now) return Promise.resolve(now);
+    return findClickableByText('Claim your gift', timeout);
+  }
+  // After the email step, Visa flows show Verify first, while Giftcards.com
+  // eGift flows can go straight to Claim. Accept whichever usable button
+  // appears first so neither flow is blocked waiting for the other.
+  function findVerifyOrClaim(timeout = 10000) {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const t = setInterval(() => {
+        const claim = findClaimButtonNow();
+        if (claim) { clearInterval(t); resolve({ type: 'claim', el: claim }); return; }
+        const verify = [...document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')]
+          .find((el) => isUsableClickable(el) && normalizedText(el) === 'verify');
+        if (verify) { clearInterval(t); resolve({ type: 'verify', el: verify }); return; }
+        if (Date.now() - start > timeout) { clearInterval(t); resolve(null); }
+      }, 250);
+    });
+  }
+
   // Wait for the first of several selectors to appear; resolves {sel, el} or null.
   function waitForAny(selectors, timeout = 20000) {
     return new Promise((resolve) => {
@@ -270,6 +309,8 @@
   ];
   const SETTING_FIELDS = [
     ['openInterval', 'Delay between opening links (seconds)', 'text', '5'],
+    ['redeemType', 'Redeem type', 'select', 'all', [['all', 'all'], ['visa', 'visa'], ['egift', '$10 egift']]],
+    ['onlyIndex', 'Only redeem #', 'text', '', null, 'For testing one card only: 1 = first card in the selected redeem type; blank = redeem all selected cards.'],
     ['debugMode', 'Debug mode (verbose logs)', 'check', false],
   ];
   const ALL_FIELDS = [...PROFILE_FIELDS, ...SETTING_FIELDS];
@@ -317,7 +358,7 @@
     const keys = ['gc_reg_' + djb2(url || '')];
     try {
       const u = new URL(url);
-      for (const p of ['id', 'token', 'lineItemId', 'lid', 'cardId']) {
+      for (const p of ['id', 'token', 'lineItemId', 'lid', 'cardId', 'eid', 'tid']) {
         const v = u.searchParams.get(p);
         if (v) keys.push('gc_regid_' + v);
       }
@@ -339,14 +380,73 @@
     }
     return '';
   }
+  // Classify a Gmail redeem link by the product text preceding its button.
+  // Unknown layouts fall back to the legacy Visa flow.
+  function findGiftType(anchor) {
+    let el = anchor;
+    for (let depth = 0; depth < 15 && el; depth++) {
+      let sib = el.previousElementSibling;
+      while (sib) {
+        const text = (sib.textContent || '').toLowerCase();
+        if (text.includes('visa')) return 'visa';
+        if (text.includes('giftcards.com egift') || text.includes('one4all') || text.includes('egift')) return 'egift';
+        sib = sib.previousElementSibling;
+      }
+      el = el.parentElement;
+    }
+    return 'visa';
+  }
+  function normalizeRedeemType(raw) {
+    const v = String(raw || '').trim().toLowerCase();
+    if (!v || v === 'all') return 'all';
+    if (v === 'visa') return 'visa';
+    if (['egift', 'e-gift', '$10 egift', '10 egift', 'giftcards', 'giftcards.com', 'giftcard', 'one4all'].includes(v)) return 'egift';
+    return null;
+  }
+  // Pending-order queue: a last-resort order handoff for child tabs whose
+  // opener/referrer/URL keys are all unavailable (e.g. noopener eGift tabs).
+  // Entries are short-lived and consumed oldest-first.
+  const PENDING_ORDERS_KEY = 'gc_pending_orders';
+  const PENDING_TTL_MS = 30 * 60 * 1000;
+  function readPendingOrders() {
+    const now = Date.now();
+    let q = [];
+    try { q = GM_getValue(PENDING_ORDERS_KEY, []) || []; } catch (e) {}
+    return (Array.isArray(q) ? q : []).filter((x) => x && x.order && now - (x.ts || 0) < PENDING_TTL_MS);
+  }
+  function pushPendingOrder(order, lid) {
+    if (!order) return;
+    const q = readPendingOrders();
+    if (q.some((x) => x.order === order && (x.lid || '') === (lid || ''))) return;
+    q.push({ order, lid: lid || '', ts: Date.now() });
+    try { GM_setValue(PENDING_ORDERS_KEY, q.slice(-50)); } catch (e) {}
+  }
+  function takePendingOrder() {
+    const q = readPendingOrders();
+    if (!q.length) return '';
+    const first = q.shift();
+    try { GM_setValue(PENDING_ORDERS_KEY, q); } catch (e) {}
+    return first.order || '';
+  }
+  function storeOrderForCurrentUrl(order) {
+    if (!order) return;
+    for (const k of orderKeysForUrl(location.href)) {
+      try { GM_setValue(k, order); } catch (e) {}
+    }
+  }
   function fallbackProfilePrompt() {
     const saved = GM_getValue(PROFILE_KEY, {});
     const data = {};
-    for (const [k, label, type, def] of ALL_FIELDS) {
+    for (const [k, label, type, def, options] of ALL_FIELDS) {
       if (type === 'check') {
         const v = prompt('Settings — ' + label + ' (yes/no):', saved[k] ? 'yes' : 'no');
         if (v === null) { toast('Cancelled; nothing was saved.'); return; }
         data[k] = /^(y|yes|true|1)/i.test(v.trim());
+      } else if (type === 'select') {
+        const choices = (options || []).map((o) => o[1]).join(' / ');
+        const v = prompt('Settings — ' + label + ' (' + choices + '):', saved[k] || def || '');
+        if (v === null) { toast('Cancelled; nothing was saved.'); return; }
+        data[k] = k === 'redeemType' ? (normalizeRedeemType(v) || v.trim()) : v.trim();
       } else {
         const v = prompt('Gift card info — ' + label + ':', saved[k] || def || '');
         if (v === null) { toast('Cancelled; nothing was saved.'); return; }
@@ -387,7 +487,7 @@
       const buildSection = (title, fields, first) => {
         panel.appendChild(mkEl('h4', title,
           'margin:' + (first ? '8px' : '16px') + ' 0 8px;font-size:12px;color:#666;text-transform:uppercase;letter-spacing:.5px;'));
-        for (const [k, label, type, def] of fields) {
+        for (const [k, label, type, def, options, note] of fields) {
           if (type === 'check') {
             const lab = mkEl('label', null, 'display:flex;align-items:center;gap:8px;margin-bottom:8px;cursor:pointer;');
             // Explicit native-checkbox styling: host pages (Gmail etc.) often
@@ -405,12 +505,29 @@
             const lab = mkEl('label', null, 'display:block;margin-bottom:8px;');
             lab.appendChild(document.createTextNode(label));
             lab.appendChild(mkEl('br'));
-            const inp = mkEl('input', null,
-              'width:100%;box-sizing:border-box;padding:6px 8px;margin-top:2px;' +
-              'border:1px solid #ccc;border-radius:6px;color:#111;background:#fff;');
-            inp.value = saved[k] || def || '';
+            let inp;
+            if (type === 'select') {
+              inp = mkEl('select', null,
+                'width:100%;box-sizing:border-box;padding:6px 8px;margin-top:2px;' +
+                'border:1px solid #ccc;border-radius:6px;color:#111;background:#fff;');
+              const values = [];
+              for (const [value, text] of options || []) {
+                const opt = mkEl('option', text);
+                opt.value = value;
+                values.push(value);
+                inp.appendChild(opt);
+              }
+              const savedValue = k === 'redeemType' ? (normalizeRedeemType(saved[k]) || def) : saved[k];
+              inp.value = values.includes(savedValue) ? savedValue : (def || values[0] || '');
+            } else {
+              inp = mkEl('input', null,
+                'width:100%;box-sizing:border-box;padding:6px 8px;margin-top:2px;' +
+                'border:1px solid #ccc;border-radius:6px;color:#111;background:#fff;');
+              inp.value = saved[k] || def || '';
+            }
             inputs[k] = inp;
             lab.appendChild(inp);
+            if (note) lab.appendChild(mkEl('div', note, 'font-size:12px;color:#666;margin-top:4px;line-height:1.35;'));
             panel.appendChild(lab);
           }
         }
@@ -513,7 +630,7 @@
     for (const a of links) {
       if (seen.has(a.href)) continue;
       seen.add(a.href);
-      items.push({ href: a.href, order: findOrderNumber(a) });
+      items.push({ href: a.href, order: findOrderNumber(a), type: findGiftType(a) });
     }
     log('found', items.length, '"Redeem now" link(s)');
     if (!items.length) {
@@ -523,23 +640,63 @@
     }
     const withOrder = items.filter((i) => i.order).length;
     debug(`${withOrder}/${items.length} link(s) have an order number`);
+    debug(`types: ${items.filter((i) => i.type === 'visa').length} visa, ${items.filter((i) => i.type === 'egift').length} egift`);
+
+    let selected = items;
+    const redeemType = normalizeRedeemType(profile.redeemType);
+    if (!redeemType) {
+      log('ERROR: "Redeem type" must be all, visa, or egift');
+      toast('"Redeem type" must be all, visa, or egift.');
+      setTimeout(hideLogBox, 4000);
+      return;
+    }
+    if (redeemType !== 'all') {
+      selected = items.filter((i) => i.type === redeemType);
+      log(`redeem type ${redeemType}: ${selected.length}/${items.length} link(s)`);
+      if (!selected.length) {
+        toast(`No ${redeemType} gift card links found on this page.`);
+        setTimeout(hideLogBox, 4000);
+        return;
+      }
+    }
+    const onlyRaw = String(profile.onlyIndex || '').trim();
+    if (onlyRaw) {
+      if (!/^\d+$/.test(onlyRaw)) {
+        log('ERROR: "Only redeem #" must be a positive whole number or blank');
+        toast('"Only redeem #" must be a positive whole number or blank.');
+        setTimeout(hideLogBox, 4000);
+        return;
+      }
+      const onlyIndex = parseInt(onlyRaw, 10);
+      if (onlyIndex < 1 || onlyIndex > selected.length) {
+        log(`ERROR: only redeem #${onlyIndex} is out of range (${selected.length} selected)`);
+        toast(`Only redeem #${onlyIndex} is out of range (${selected.length} selected).`);
+        setTimeout(hideLogBox, 4000);
+        return;
+      }
+      const selectedTotal = selected.length;
+      selected = [selected[onlyIndex - 1]];
+      log(`only redeem #${onlyIndex} selected (${selectedTotal} total)`);
+    }
+    try { GM_setValue(PENDING_ORDERS_KEY, []); } catch (e) {}
 
     const iv = parseFloat(profile.openInterval);
     const delaySec = isFinite(iv) && iv > 0 ? iv : 5;
-    log(`opening ${items.length} link(s), one every ${delaySec}s`);
-    toast(`Opening ${items.length} gift card link(s)…`);
-    for (const { href, order } of items) {
+    log(`opening ${selected.length} link(s), one every ${delaySec}s`);
+    toast(`Opening ${selected.length} gift card link(s)…`);
+    for (const { href, order, type } of selected) {
       const lid = lineItemIdFromUrl(href);
       if (lid && order) {
         try { GM_setValue('gc_order_' + lid, order); } catch (e) {}
-        debug('mapped', lid, '-> order', order);
+        debug('mapped', lid, '-> order', order, '| type', type);
       } else if (order && !lid) {
         debug('order found but no lineItemId in href, cannot map:', href.slice(0, 120));
       }
+      pushPendingOrder(order, lid);
       GM_openInTab(href, { active: false, insert: true, setParent: true });
       await sleep(delaySec * 1000);
     }
-    log(`done — opened ${items.length} link(s); solve the CAPTCHA in each tab`);
+    log(`done — opened ${selected.length} link(s); solve the CAPTCHA in each tab`);
     setTimeout(hideLogBox, 4000);
   }
 
@@ -600,6 +757,7 @@
     const emailInput = first && first.sel === 'input[placeholder="E-mail"]'
       ? (document.querySelector('input[placeholder="E-mail"]') || first.el)
       : null;
+    let claimBtn = null;
     if (emailInput) {
       debug('email input found');
       await sleep(1500);
@@ -607,18 +765,25 @@
       else debug('email already filled');
       await sleep(800);
 
-      const verifyBtn = await findClickableByText('Verify', 10000);
-      if (!verifyBtn) { log('ERROR: "Verify" button not found'); toast('"Verify" button not found.'); return; }
-      log('clicking Verify');
-      verifyBtn.click();
+      const next = await findVerifyOrClaim(10000);
+      if (next && next.type === 'verify') {
+        log('clicking Verify');
+        next.el.click();
+      } else if (next && next.type === 'claim') {
+        claimBtn = next.el;
+        debug('claim button already present after email step');
+      } else {
+        log('WARNING: neither "Verify" nor "Claim your gift" appeared after email; trying claim lookup');
+      }
     } else {
       debug('no email field (already verified or skipped); trying claim button directly');
     }
 
     log('looking for "Claim your gift" button…');
-    const claimBtn = await findClickableByText('Claim your gift', 25000);
+    if (!claimBtn) claimBtn = await findClaimButton(25000);
     if (!claimBtn) { log('ERROR: "Claim your gift" button not found after 25s'); toast('"Claim your gift" button not found.'); return; }
     log('claim button found, clicking it now');
+    pushPendingOrder(orderNumber, lid);
     await sleep(1000);
     try { claimBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
     const beforeUrl = location.href;
@@ -748,15 +913,9 @@
     return GM_listValues().filter((k) => k.startsWith(CARD_PREFIX)).length;
   }
 
-  async function handleCardPage() {
-    debug('issued-card page detected, waiting for card values…');
-    const numEl = await waitFor('span#cardNumber2', 25000);
-    if (!numEl) { log('ERROR: span#cardNumber2 never appeared'); return; }
-    await sleep(1500); // let the values render
-    const cardNumber = numEl.innerText.trim();
-    const cvv = (document.querySelector('span#cvv2') || { innerText: '' }).innerText.trim();
-    const valid = (document.querySelector('div.alignDiv') || { innerText: '' }).innerText.trim();
-    if (!cardNumber) return;
+  async function saveCollectedCard(fields) {
+    const cardNumber = (fields.cardNumber || '').trim();
+    if (!cardNumber) return null;
     const { order: foundOrder, src } = await resolveCardOrder();
     if (foundOrder) debug('order resolved via ' + src + ':', foundOrder);
     else debug('no order number resolved for this card');
@@ -765,8 +924,11 @@
     const existing = GM_getValue(key, null);
     const record = {
       cardNumber,
-      valid,
-      cvv,
+      valid: fields.valid || '',
+      cvv: fields.cvv || '',
+      pin: fields.pin || '',
+      balance: fields.balance || '',
+      type: fields.type || 'visa',
       // A re-collected card keeps its original order/redeem time; only the
       // collection time (and status) refresh. A newly seen order fills gaps.
       order: foundOrder || (existing && existing.order) || '',
@@ -778,37 +940,126 @@
     GM_setValue(key, record);
     const masked = cardNumber.replace(/\d(?=\d{4})/g, '*');
     const orderTag = record.order ? ' (order ' + record.order + ')' : '';
-    if (existing) {
-      log('card re-collected (already redeemed before):', masked + orderTag);
+    return { existing, record, masked, orderTag };
+  }
+
+  async function handleCardPage() {
+    debug('issued-card page detected, waiting for card values…');
+    const numEl = await waitFor('span#cardNumber2', 25000);
+    if (!numEl) { log('ERROR: span#cardNumber2 never appeared'); return; }
+    await sleep(1500); // let the values render
+    const cardNumber = numEl.innerText.trim();
+    const cvv = (document.querySelector('span#cvv2') || { innerText: '' }).innerText.trim();
+    const valid = (document.querySelector('div.alignDiv') || { innerText: '' }).innerText.trim();
+    const saved = await saveCollectedCard({ cardNumber, valid, cvv, type: 'visa' });
+    if (!saved) return;
+    if (saved.existing) {
+      log('card re-collected (already redeemed before):', saved.masked + saved.orderTag);
       toast(`Card re-collected (already redeemed). Total: ${countCards()}.`, 7000);
     } else {
-      log('card saved (first redeem):', masked + orderTag);
+      log('card saved (first redeem):', saved.masked + saved.orderTag);
       toast(`Card saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
     }
   }
 
+  async function handleEgiftCardPage() {
+    debug('eGift info page detected, waiting for card values…');
+    let numEl = await waitFor('.showCardInfo #cardNumber', 25000) || await waitFor('#cardNumber', 5000);
+    for (let i = 0; i < 40 && numEl && !numEl.innerText.trim(); i++) {
+      await sleep(250);
+      numEl = document.querySelector('.showCardInfo #cardNumber') || document.querySelector('#cardNumber') || numEl;
+    }
+    if (!numEl || !numEl.innerText.trim()) { log('ERROR: eGift card number never appeared'); return; }
+    await sleep(800); // let PIN/balance render
+    const cardNumber = numEl.innerText.trim();
+    const pin = (document.querySelector('.showCardInfo #pin') || document.querySelector('#pin') || { innerText: '' }).innerText.trim();
+    const balance = (document.querySelector('.showCardInfo .balance span') || document.querySelector('.showCardInfo .balance') || { innerText: '' }).innerText.trim();
+    const saved = await saveCollectedCard({ cardNumber, pin, balance, type: 'egift' });
+    if (!saved) return;
+    if (saved.existing) {
+      log('eGift re-collected (already redeemed before):', saved.masked + saved.orderTag);
+      toast(`eGift re-collected (already redeemed). Total: ${countCards()}.`, 7000);
+    } else {
+      log('eGift saved (first redeem):', saved.masked + saved.orderTag);
+      toast(`eGift saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
+    }
+  }
+
   async function routeActivationspot() {
-    // The same domain hosts both the registration form and the issued-card
-    // page — whichever marker appears first decides the handler.
+    // The same domain hosts the registration form, the issued-card page,
+    // and an eGift interstitial — whichever marker appears first decides
+    // the handler.
     debug('activationspot page detected, routing…');
     return routeCardOrForm();
   }
 
+  function findViewEgiftButtonNow() {
+    const direct = document.querySelector('button#viewEgiftBtn');
+    if (direct && !direct.disabled && normalizedText(direct).includes('view my egift')) return direct;
+    return [...document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')]
+      .find((el) => isUsableClickable(el) && normalizedText(el) === 'view my egift') || null;
+  }
+  function hasEgiftCardValue() {
+    const el = document.querySelector('.showCardInfo #cardNumber') || document.querySelector('#cardNumber');
+    return !!(el && el.innerText && el.innerText.trim());
+  }
+  function clickViewEgiftButton(btn) {
+    try { btn.scrollIntoView({ block: 'center' }); } catch (e) {}
+    try { btn.focus(); } catch (e) {}
+    const opts = { bubbles: true, cancelable: true, view: window, button: 0 };
+    for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+      try { btn.dispatchEvent(new MouseEvent(type, opts)); } catch (e) {}
+    }
+    btn.click();
+  }
+
   // Generic: card detail page (already redeemed or just claimed) vs
-  // registration form — whichever marker appears first wins.
+  // registration form vs eGift interstitial — whichever marker appears
+  // first wins. The interstitial only reveals the gift after its button
+  // is clicked; that click can also open a new tab via window.open, so
+  // hook window.open here too and retry a few times if nothing changes.
   async function routeCardOrForm() {
-    for (let i = 0; i < 60; i++) {
+    installOpenHook();
+    capturedClaim = null;
+    let deadline = Date.now() + 20000;
+    let viewAttempts = 0;
+    let lastViewClickAt = 0;
+    while (Date.now() < deadline) {
       if (document.querySelector('span#cardNumber2')) {
         log('card detail page detected');
         return handleCardPage();
+      }
+      if (hasEgiftCardValue()) {
+        log('eGift info page detected');
+        return handleEgiftCardPage();
       }
       if (document.querySelector('input#emailAddress')) {
         debug('registration form detected');
         return handleRegistration();
       }
+      if (capturedClaim) {
+        if (capturedClaim.blocked && capturedClaim.url) {
+          log('View my eGift popup was blocked; opening eGift page ourselves');
+          GM_openInTab(capturedClaim.url, { active: false, insert: true, setParent: true });
+        } else {
+          log('site opened the eGift page natively');
+        }
+        return;
+      }
+      const viewBtn = findViewEgiftButtonNow();
+      if (viewBtn && viewAttempts < 3 && Date.now() - lastViewClickAt > 1500) {
+        viewAttempts++;
+        lastViewClickAt = Date.now();
+        log(`eGift interstitial detected; clicking View my eGift (attempt ${viewAttempts})`);
+        clickViewEgiftButton(viewBtn);
+        deadline = Date.now() + 25000;
+        await sleep(1200);
+        continue;
+      }
       await sleep(250);
     }
-    log('WARNING: page shows neither card details nor registration form');
+    if (viewAttempts) log('WARNING: View my eGift click did not reveal card details');
+    else log('WARNING: page shows neither card details, registration form, nor eGift view button');
   }
 
   // Safe URL description for logs: origin + path + param NAMES (never values).
@@ -884,6 +1135,12 @@
         if (o) { debug('  via urlkey:', o); return { order: o, src: 'urlkey' }; }
       } catch (e) {}
     }
+    const pending = takePendingOrder();
+    if (pending) {
+      storeOrderForCurrentUrl(pending);
+      debug('  via pending queue:', pending);
+      return { order: pending, src: 'pending' };
+    }
     debug('  no order found by any method');
     return { order: '', src: 'none' };
   }
@@ -932,6 +1189,13 @@
       const m = (document.body ? document.body.innerText : '').match(/Order\s*Number\s*:\s*([\d-]+)/i);
       if (m) { debug('  via page text:', m[1].trim()); return { order: m[1].trim(), src: 'page' }; }
     } catch (e) {}
+    // 6. Pending queue from Gmail/giftcards tab (noopener child tabs).
+    const pending = takePendingOrder();
+    if (pending) {
+      storeOrderForCurrentUrl(pending);
+      debug('  via pending queue:', pending);
+      return { order: pending, src: 'pending' };
+    }
     debug('  no order found by any method');
     return { order: '', src: 'none' };
   }
@@ -952,10 +1216,11 @@
   }
 
   function buildTsv(rows) {
-    const header = 'order_number\tcard_number\tvalid_thru\tcvv\tredeemed_at\tcollected_at\tstatus';
+    const header = 'order_number\tcard_number\tvalid_thru\tcvv\tpin\tredeemed_at\tcollected_at\tstatus\tbalance\ttype';
     const lines = rows.map((r) =>
-      [r.order || '', r.cardNumber || '', r.valid || '', r.cvv || '',
-       r.redeemedAt || '', r.collectedAt || '', r.status || ''].join('\t')
+      [r.order || '', r.cardNumber || '', r.valid || '', r.cvv || '', r.pin || '',
+       r.redeemedAt || '', r.collectedAt || '', r.status || '',
+       r.balance || '', r.type || 'visa'].join('\t')
     );
     return header + '\n' + lines.join('\n');
   }
@@ -1007,7 +1272,7 @@
     } else {
       const table = mkEl('table', null, 'width:100%;border-collapse:collapse;font-size:12px;');
       const head = mkEl('tr');
-      ['Order #', 'Card number', 'Valid thru', 'CVV', 'Redeemed at', 'Collected at', 'Status'].forEach((t) =>
+      ['Order #', 'Card number', 'Valid thru', 'CVV', 'PIN', 'Redeemed at', 'Collected at', 'Status', 'Balance', 'Type'].forEach((t) =>
         head.appendChild(mkEl('th', t, 'text-align:left;padding:6px 8px;border-bottom:2px solid #ddd;white-space:nowrap;'))
       );
       table.appendChild(head);
@@ -1018,9 +1283,12 @@
           r.cardNumber || '',
           r.valid || '',
           r.cvv || '',
+          r.pin || '',
           fmtTs(r.redeemedAt),
           fmtTs(r.collectedAt),
           r.status || '',
+          r.balance || '',
+          r.type || 'visa',
         ].forEach((c) =>
           tr.appendChild(mkEl('td', c, 'padding:6px 8px;border-bottom:1px solid #eee;white-space:nowrap;'))
         );
