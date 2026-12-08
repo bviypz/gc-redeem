@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Gift Card Redeemer (giftcards.com)
 // @namespace    gc-redeemer
-// @version      1.5.13
+// @version      1.5.14
 // @description  Redeem ALL giftcards.com "Redeem now" links from your Gmail, auto-fill the Visa registration form, and collect Visa/eGift card data into a TSV download. You solve the CAPTCHA manually.
 // @match        *://mail.google.com/*
 // @match        *://*.giftcards.com/*
@@ -31,19 +31,20 @@
  *     the registration form on each card page, then stops so YOU solve the
  *     reCAPTCHA and submit manually.
  *  5. After the VisaVirtualAccount pages load, each card number is saved
- *     automatically (with its order number and redeem time). Tampermonkey
- *     menu -> "GC: View collected cards" to review them, or "GC: Download
- *     card data (TSV)" to export (columns: order_number, card_number,
- *     valid_thru, cvv, redeemed_at, collected_at, status).
+ *     automatically (with its redeem time). Tampermonkey menu ->
+ *     "GC: View collected cards" to review them, or "GC: Download
+ *     card data (TSV)" to export (columns: type, card_number, valid_thru,
+ *     cvv, pin, redeemed_at, collected_at, status, balance).
  *     Re-running a card keeps its original redeemed_at, refreshes
  *     collected_at, and marks status=recollected (vs first_redeem).
  *
  * Already-redeemed cards are handled: if claiming lands straight on the card
  * detail page (no registration form), the card is scraped directly.
  *
- * The giftcards.com redeem tab closes itself after a successful claim, once
- * the order number has been handed to the registration/card tab (2s after
- * the handoff, 5s when we reopened a blocked popup, 90s backstop). Debug
+ * Links are always redeemed one by one: the next link opens only after the
+ * current card is captured or skipped as failed. The giftcards.com redeem
+ * tab closes itself after a successful claim (5s when we reopened a blocked
+ * popup, otherwise after a 90s backstop). Debug
  * mode disables the auto-close so tabs stay open for inspection. The Gmail
  * tab and any tab where the claim produced nothing are always left open.
  * NOTE: after updating the script, reload any already-open tabs — they keep
@@ -308,10 +309,9 @@
     ['phoneNumber', 'Phone number', 'text', ''],
   ];
   const SETTING_FIELDS = [
-    ['openInterval', 'Delay between opening links (seconds)', 'text', '5'],
+    ['openInterval', 'Delay between cards (seconds)', 'text', '5'],
     ['redeemType', 'Redeem type', 'select', 'all', [['all', 'all'], ['visa', 'visa'], ['egift', '$10 egift'], ['target', 'target giftcard']]],
     ['onlyIndex', 'Only redeem #', 'text', '', null, 'Within the selected redeem type: 1 = first card; 5-9 = cards 5 through 9; blank = redeem all selected cards.'],
-    ['sequenceMode', 'Sequence mode (one at a time)', 'check', false],
     ['debugMode', 'Debug mode (verbose logs)', 'check', false],
   ];
   const ALL_FIELDS = [...PROFILE_FIELDS, ...SETTING_FIELDS];
@@ -341,10 +341,11 @@
     return s.toUpperCase(); // unknown format: pass through, matching tries value/text
   }
 
-  // --- order-number tracking ---
-  // Gmail shows "<p>Order Number: 9768-XXXXXXXX-5460</p>" right before each
-  // "Redeem now" button. We map lineItemId -> order number in storage so
-  // downstream tabs (which only know URLs) can resolve it.
+  // --- sequence progress keys ---
+  // Progress markers are keyed by the redeem link's lineItemId (or a hash
+  // of the href when no lineItemId is present). They only tell Gmail's
+  // one-by-one loop whether the current card opened, claimed, reached
+  // activationspot, or failed.
   function djb2(str) {
     let h = 5381;
     for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0;
@@ -354,44 +355,8 @@
     const m = (url || '').match(/lineItemId(?:=|%3D)([^&%#]+)/i);
     return m ? decodeURIComponent(m[1]) : '';
   }
-  // Candidate storage keys for an order number, derived from a tab's own URL.
-  function orderKeysForUrl(url) {
-    const keys = ['gc_reg_' + djb2(url || '')];
-    try {
-      const u = new URL(url);
-      for (const p of ['id', 'token', 'lineItemId', 'lid', 'cardId', 'eid', 'tid']) {
-        const v = u.searchParams.get(p);
-        if (v) keys.push('gc_regid_' + v);
-      }
-    } catch (e) {}
-    return keys;
-  }
-  // Find the nearest "Order Number: ..." before the anchor in document
-  // order. (Matching the first order number inside a large preceding
-  // container mis-maps later buttons in multi-card emails.)
-  function findOrderNumber(anchor) {
-    try {
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      let last = '';
-      let node;
-      while ((node = walker.nextNode())) {
-        if (anchor.contains(node)) break;
-        const matches = [...(node.textContent || '').matchAll(/Order\s*Number\s*:\s*([\d-]+)/gi)];
-        if (matches.length) last = matches[matches.length - 1][1].trim();
-      }
-      if (last) return last;
-    } catch (e) {}
-    let el = anchor;
-    for (let depth = 0; depth < 15 && el; depth++) {
-      let sib = el.previousElementSibling;
-      while (sib) {
-        const matches = [...(sib.textContent || '').matchAll(/Order\s*Number\s*:\s*([\d-]+)/gi)];
-        if (matches.length) return matches[matches.length - 1][1].trim();
-        sib = sib.previousElementSibling;
-      }
-      el = el.parentElement;
-    }
-    return '';
+  function progressKeyForUrl(url) {
+    return lineItemIdFromUrl(url) || ('href-' + djb2(url || ''));
   }
   // Classify a Gmail redeem link by the nearest product keyword before
   // its button in document order. Unknown layouts fall back to Visa.
@@ -430,67 +395,31 @@
     if (['egift', 'e-gift', '$10 egift', '10 egift', 'giftcards', 'giftcards.com', 'giftcard', 'one4all'].includes(v)) return 'egift';
     return null;
   }
-  // Pending-order queue: a last-resort order handoff for child tabs whose
-  // opener/referrer/URL keys are all unavailable (e.g. noopener eGift tabs).
-  // Entries are short-lived; resolution prefers a matching lineItemId and
-  // otherwise the newest claim, and clears entries once resolved.
-  const PENDING_ORDERS_KEY = 'gc_pending_orders';
-  const PENDING_TTL_MS = 30 * 60 * 1000;
-  function readPendingOrders() {
-    const now = Date.now();
-    let q = [];
-    try { q = GM_getValue(PENDING_ORDERS_KEY, []) || []; } catch (e) {}
-    return (Array.isArray(q) ? q : []).filter((x) => x && x.order && now - (x.ts || 0) < PENDING_TTL_MS);
-  }
-  function pushPendingOrder(order, lid) {
-    if (!order) return;
-    const q = readPendingOrders();
-    if (q.some((x) => x.order === order && (x.lid || '') === (lid || ''))) return;
-    q.push({ order, lid: lid || '', ts: Date.now() });
-    try { GM_setValue(PENDING_ORDERS_KEY, q.slice(-50)); } catch (e) {}
-  }
-  function removePendingOrder(order) {
-    if (!order) return;
-    const q = readPendingOrders().filter((x) => x.order !== order);
-    try { GM_setValue(PENDING_ORDERS_KEY, q); } catch (e) {}
-  }
-  function takePendingOrder(preferredLid) {
-    const q = readPendingOrders();
-    if (!q.length) return '';
-    let idx = preferredLid ? q.findIndex((x) => x.lid === preferredLid) : -1;
-    if (idx < 0) idx = q.length - 1; // newest claim, not stale oldest entry
-    const [picked] = q.splice(idx, 1);
-    try { GM_setValue(PENDING_ORDERS_KEY, q); } catch (e) {}
-    return picked.order || '';
-  }
-  function storeOrderForCurrentUrl(order) {
-    if (!order) return;
-    for (const k of orderKeysForUrl(location.href)) {
-      try { GM_setValue(k, order); } catch (e) {}
-    }
-  }
-  // Progress markers let the Gmail tab's sequence mode tell a dead hop
+  // Progress markers let Gmail's one-by-one loop tell a dead hop
   // (e.g. activationspot answering HTTP 406, so no script ever runs there)
   // apart from a card that is merely waiting on the user (CAPTCHA).
+  // Only one card is active at a time, so child tabs report against the
+  // current progress key set by Gmail / the giftcards.com tab.
   const PROGRESS_PREFIX = 'gc_progress_';
-  function writeProgress(order, stage) {
-    if (!order) return;
-    try { GM_setValue(PROGRESS_PREFIX + order, { stage, ts: Date.now() }); } catch (e) {}
+  const CURRENT_PROGRESS_KEY = 'gc_current_progress_key';
+  function setCurrentProgressKey(progressKey) {
+    if (!progressKey) return;
+    try { GM_setValue(CURRENT_PROGRESS_KEY, progressKey); } catch (e) {}
   }
-  function readProgress(order) {
-    if (!order) return null;
-    try { return GM_getValue(PROGRESS_PREFIX + order, null); } catch (e) { return null; }
+  function currentProgressKey() {
+    try { return GM_getValue(CURRENT_PROGRESS_KEY, '') || ''; } catch (e) { return ''; }
   }
-  function clearProgress(order) {
-    if (!order) return;
-    try { GM_deleteValue(PROGRESS_PREFIX + order); } catch (e) {}
+  function writeProgress(progressKey, stage) {
+    if (!progressKey) return;
+    try { GM_setValue(PROGRESS_PREFIX + progressKey, { stage, ts: Date.now() }); } catch (e) {}
   }
-  function resolveOrderForProgress() {
-    for (const k of orderKeysForUrl(location.href)) {
-      try { const v = GM_getValue(k, ''); if (v) return v; } catch (e) {}
-    }
-    const pending = readPendingOrders();
-    return pending.length ? (pending[pending.length - 1].order || '') : '';
+  function readProgress(progressKey) {
+    if (!progressKey) return null;
+    try { return GM_getValue(PROGRESS_PREFIX + progressKey, null); } catch (e) { return null; }
+  }
+  function clearProgress(progressKey) {
+    if (!progressKey) return;
+    try { GM_deleteValue(PROGRESS_PREFIX + progressKey); } catch (e) {}
   }
   function fallbackProfilePrompt() {
     const saved = GM_getValue(PROFILE_KEY, {});
@@ -662,9 +591,9 @@
     await sleep(500);
   }
 
-  /* ---------------- Gmail: open every redeem link ---------------- */
+  /* ---------------- Gmail: open redeem links one by one ---------------- */
 
-  // Sequence mode: wait until the just-opened card has been captured into
+  // One-by-one mode: wait until the just-opened card has been captured into
   // Tampermonkey storage before opening the next Gmail link. A card whose
   // claim hop died (no live activationspot page, e.g. HTTP 406) or whose
   // tab reported failure is returned as failed so the batch can skip it
@@ -687,9 +616,8 @@
         .filter((k) => k.startsWith(CARD_PREFIX))
         .map((k) => ({ key: k, record: GM_getValue(k) }))
         .filter((x) => x.record);
-      // Detect capture by storage change, not by order equality: a saved
-      // record can carry a blank or previously resolved order value, and
-      // sequence mode has only one active card at a time.
+      // Detect capture by storage change: only one card is active at a
+      // time, so a new/updated card record is the current card.
       const hit = rows.find(({ key, record }) => {
         const ts = Date.parse(record.collectedAt || '') || record.ts || 0;
         if (ts < openedAt - 5000) return false;
@@ -711,7 +639,7 @@
         return { status: 'failed', reason: 'no giftcards progress within 90s (tab may not have opened)' };
       }
       if (Date.now() - lastLog > 30000) {
-        debug('sequence mode: still waiting for card capture…');
+        debug('still waiting for card capture…');
         lastLog = Date.now();
       }
       await sleep(2000);
@@ -737,14 +665,14 @@
 
     const links = [...document.querySelectorAll('a')]
       .filter((a) => a.textContent.trim() === 'Redeem now' && a.href.includes('giftcards.com'));
-    // Dedupe by href, keeping the order number found near each button.
+    // Dedupe by href.
     const items = [];
     const seen = new Set();
     for (const a of links) {
       if (seen.has(a.href)) continue;
       seen.add(a.href);
       const type = findGiftType(a);
-      items.push({ href: a.href, order: type === 'egift' ? '' : findOrderNumber(a), type });
+      items.push({ href: a.href, type });
     }
     log('found', items.length, '"Redeem now" link(s)');
     if (!items.length) {
@@ -752,15 +680,13 @@
       setTimeout(hideLogBox, 4000);
       return;
     }
-    const withOrder = items.filter((i) => i.order).length;
-    debug(`${withOrder}/${items.length} link(s) have an order number`);
     debug(`types: ${items.filter((i) => i.type === 'visa').length} visa, ${items.filter((i) => i.type === 'egift').length} egift, ${items.filter((i) => i.type === 'target').length} target`);
 
     let selected = items;
     const redeemType = normalizeRedeemType(profile.redeemType);
     if (!redeemType) {
-      log('ERROR: "Redeem type" must be all, visa, or egift');
-      toast('"Redeem type" must be all, visa, or egift.');
+      log('ERROR: "Redeem type" must be all, visa, egift, or target');
+      toast('"Redeem type" must be all, visa, egift, or target.');
       setTimeout(hideLogBox, 4000);
       return;
     }
@@ -794,57 +720,44 @@
       selected = selected.slice(startIndex - 1, endIndex);
       log(`only redeem ${startIndex === endIndex ? `#${startIndex}` : `${startIndex}-${endIndex}`} selected (${selectedTotal} total)`);
     }
-    try { GM_setValue(PENDING_ORDERS_KEY, []); } catch (e) {}
 
     const iv = parseFloat(profile.openInterval);
     const delaySec = isFinite(iv) && iv > 0 ? iv : 5;
-    const sequenceMode = profile.sequenceMode === true;
-    log(sequenceMode
-      ? `opening ${selected.length} link(s) in sequence mode`
-      : `opening ${selected.length} link(s), one every ${delaySec}s`);
-    toast(`Opening ${selected.length} gift card link(s)…`);
+    log(`opening ${selected.length} link(s), one by one`);
+    toast(`Opening ${selected.length} gift card link(s), one by one…`);
     const failures = [];
     for (let idx = 0; idx < selected.length; idx++) {
-      const { href, order, type } = selected[idx];
-      const lid = lineItemIdFromUrl(href);
-      if (lid && order) {
-        try { GM_setValue('gc_order_' + lid, order); } catch (e) {}
-        debug('mapped', lid, '-> order', order, '| type', type);
-      } else if (order && !lid) {
-        debug('order found but no lineItemId in href, cannot map:', href.slice(0, 120));
-      }
-      pushPendingOrder(order, lid);
-      const progressKey = type === 'egift' ? lid : order;
+      const { href, type } = selected[idx];
+      const progressKey = progressKeyForUrl(href);
+      debug('card', idx + 1, '| type', type, '| progress key', progressKey);
       clearProgress(progressKey);
-      let before = sequenceMode ? snapshotCardTimestamps() : null;
+      setCurrentProgressKey(progressKey);
+      let before = snapshotCardTimestamps();
       let openedAt = Date.now();
-      GM_openInTab(href, { active: sequenceMode, insert: true, setParent: true });
-      if (sequenceMode) {
-        log(`sequence mode: opened card ${idx + 1}/${selected.length}; waiting for capture…`);
-        let res = await waitForCardCaptured(progressKey, openedAt, before);
-        if (res.status === 'failed' && res.reason.includes('tab may not have opened')) {
-          log(`sequence mode: reopening card ${idx + 1}/${selected.length} once`);
-          before = snapshotCardTimestamps();
-          openedAt = Date.now();
-          GM_openInTab(href, { active: true, insert: true, setParent: true });
-          res = await waitForCardCaptured(progressKey, openedAt, before);
-        }
-        if (res.status !== 'captured') {
-          failures.push(order || `#${idx + 1}`);
-          log(`WARNING: sequence mode: card ${idx + 1}/${selected.length} ${res.status} (${res.reason}); skipping to next`);
-        } else {
-          log(`sequence mode: card ${idx + 1}/${selected.length} captured`);
-        }
-        if (idx < selected.length - 1) await sleep(delaySec * 1000);
-      } else {
-        await sleep(delaySec * 1000);
+      GM_openInTab(href, { active: true, insert: true, setParent: true });
+      log(`opened card ${idx + 1}/${selected.length}; waiting for capture…`);
+      let res = await waitForCardCaptured(progressKey, openedAt, before);
+      if (res.status === 'failed' && res.reason.includes('tab may not have opened')) {
+        log(`reopening card ${idx + 1}/${selected.length} once`);
+        before = snapshotCardTimestamps();
+        openedAt = Date.now();
+        setCurrentProgressKey(progressKey);
+        GM_openInTab(href, { active: true, insert: true, setParent: true });
+        res = await waitForCardCaptured(progressKey, openedAt, before);
       }
+      if (res.status !== 'captured') {
+        failures.push(`#${idx + 1}`);
+        log(`WARNING: card ${idx + 1}/${selected.length} ${res.status} (${res.reason}); skipping to next`);
+      } else {
+        log(`card ${idx + 1}/${selected.length} captured`);
+      }
+      if (idx < selected.length - 1) await sleep(delaySec * 1000);
     }
     if (failures.length) {
-      log(`sequence mode finished with ${failures.length} skipped card(s): ${failures.join(', ')}`);
-      toast(`Sequence done. Skipped ${failures.length} card(s): ${failures.join(', ')}`, 10000);
+      log(`finished with ${failures.length} skipped card(s): ${failures.join(', ')}`);
+      toast(`Done. Skipped ${failures.length} card(s): ${failures.join(', ')}`, 10000);
     }
-    log(`done — opened ${selected.length} link(s); solve the CAPTCHA in each tab`);
+    log(`done — opened ${selected.length} link(s) one by one`);
     setTimeout(hideLogBox, 4000);
   }
 
@@ -862,15 +775,10 @@
       return handleCardPage();
     }
 
-    // Resolve this tab's order number via the lineItemId in our URL.
-    let lid = '';
-    let orderNumber = '';
-    try {
-      lid = lineItemIdFromUrl(location.href);
-      if (lid) orderNumber = GM_getValue('gc_order_' + lid, '');
-    } catch (e) {}
-    debug('lineItemId in page URL:', lid || '(none)', '| mapped order:', orderNumber || '(none)');
-    const progressKey = orderNumber || lid;
+    const lid = lineItemIdFromUrl(location.href);
+    const progressKey = progressKeyForUrl(location.href);
+    setCurrentProgressKey(progressKey);
+    debug('lineItemId in page URL:', lid || '(none)', '| progress key:', progressKey);
     writeProgress(progressKey, 'opened');
 
     const profile = GM_getValue(PROFILE_KEY, null);
@@ -881,11 +789,7 @@
       return;
     }
 
-    // Serve the order number to child tabs (registration / card detail) that
-    // ask via postMessage. Referrer is origin-only cross-origin and claim
-    // URLs often redirect, so this direct channel is the reliable one.
-    // Auto-close: once a child has been served the order, this tab's job is
-    // done -> close it shortly after (safe: the child already has the data).
+    // Auto-close after a successful claim; debug mode keeps tabs open.
     let closeTimer = null;
     const scheduleClose = (ms, why) => {
       if (closeTimer) clearTimeout(closeTimer);
@@ -895,13 +799,6 @@
         window.close();
       }, ms);
     };
-    window.addEventListener('message', (e) => {
-      if (e.data && e.data.type === 'gc-whoami' && orderNumber) {
-        try { e.source.postMessage({ type: 'gc-order', order: orderNumber }, '*'); } catch (err) {}
-        debug('answered order request from child tab');
-        scheduleClose(2000, 'order handed off to child tab');
-      }
-    });
 
     // The email step is skipped when the page doesn't show it (already verified).
     // Re-query: the node captured by the initial race may be stale after a re-render.
@@ -934,7 +831,6 @@
     if (!claimBtn) claimBtn = await findClaimButton(25000);
     if (!claimBtn) { writeProgress(progressKey, 'failed'); log('ERROR: "Claim your gift" button not found after 25s'); toast('"Claim your gift" button not found.'); return; }
     log('claim button found, clicking it now');
-    pushPendingOrder(orderNumber, lid);
     await sleep(1000);
     try { claimBtn.scrollIntoView({ block: 'center' }); } catch (e) {}
     const beforeUrl = location.href;
@@ -944,20 +840,11 @@
     let outcome = null; // 'opened-native' | 'opened-by-us' | 'navigated'
     for (let i = 0; i < 40; i++) {
       if (capturedClaim) {
-        // Stash the order number under keys derived from the registration URL
-        // so the new tab can resolve it (via referrer or its own URL).
-        if (orderNumber) {
-          for (const k of orderKeysForUrl(capturedClaim.url)) {
-            try { GM_setValue(k, orderNumber); } catch (e) {}
-          }
-          debug('stored order under URL-derived keys');
-        }
         if (capturedClaim.blocked && capturedClaim.url) {
           log('popup was blocked by the browser; opening registration URL ourselves');
           // Open the captured URL exactly as the site produced it. Adding
           // our own query params can make strict activationspot endpoints
-          // reject the request; order handoff now uses stored URL keys and
-          // the pending-order queue instead.
+          // reject the request.
           GM_openInTab(capturedClaim.url, { active: false, insert: true, setParent: true });
           outcome = 'opened-by-us';
         } else {
@@ -984,14 +871,11 @@
       return; // never close on failure
     }
     if (outcome === 'opened-by-us') {
-      // Child resolves the order from stored URL keys / pending queue.
       log('done — closing this tab in 5s');
       scheduleClose(5000, 'blocked popup reopened');
     } else {
-      // 'opened-native': the message listener above closes this tab 2s after
-      // the child asks for the order. Backstop in case it never asks.
-      log('done — this tab will close once the order is handed off');
-      scheduleClose(90000, 'backstop: child tab never asked for the order');
+      log('done — closing this tab in 90s');
+      scheduleClose(90000, 'claim opened child tab');
     }
   }
 
@@ -1003,15 +887,6 @@
     if (!profile) {
       toast('Open "GC: Settings" from the Tampermonkey menu first.', 8000);
       return;
-    }
-    // Remember the order number for the card page (sessionStorage is per-tab,
-    // so no cross-tab race even with many cards in flight).
-    const { order: regOrder, src: regSrc } = await resolveRegOrder();
-    if (regOrder) {
-      try { sessionStorage.setItem('gc_order', regOrder); } catch (e) {}
-      debug('order for this registration:', regOrder, '(via ' + regSrc + ')');
-    } else {
-      debug('no order resolved for this registration tab');
     }
     const set = async (sel, val) => {
       const el = await waitFor(sel, 15000);
@@ -1064,24 +939,18 @@
   async function saveCollectedCard(fields) {
     const cardNumber = (fields.cardNumber || '').trim();
     if (!cardNumber) return null;
-    const trackOrder = fields.type !== 'egift';
-    const { order: foundOrder, src } = trackOrder ? await resolveCardOrder() : { order: '', src: 'egift' };
-    if (!trackOrder) debug('eGift: order tracking disabled');
-    else if (foundOrder) debug('order resolved via ' + src + ':', foundOrder);
-    else debug('no order number resolved for this card');
     const now = new Date().toISOString();
     const key = CARD_PREFIX + cardNumber.replace(/\s+/g, '');
     const existing = GM_getValue(key, null);
     const record = {
+      type: fields.type || 'visa',
       cardNumber,
       valid: fields.valid || '',
       cvv: fields.cvv || '',
       pin: fields.pin || '',
       balance: fields.balance || '',
-      type: fields.type || 'visa',
-      // A re-collected card keeps its original order/redeem time; only the
-      // collection time (and status) refresh. A newly seen order fills gaps.
-      order: trackOrder ? (foundOrder || (existing && existing.order) || '') : '',
+      // A re-collected card keeps its original redeem time; only the
+      // collection time (and status) refresh.
       redeemedAt: (existing && existing.redeemedAt) || now,
       collectedAt: now,
       status: existing ? 'recollected' : 'first_redeem',
@@ -1089,26 +958,35 @@
     };
     GM_setValue(key, record);
     const masked = cardNumber.replace(/\d(?=\d{4})/g, '*');
-    const orderTag = record.order ? ' (order ' + record.order + ')' : '';
-    return { existing, record, masked, orderTag };
+    return { existing, record, masked };
   }
 
   async function handleCardPage() {
     if (hasTargetCardValue()) return handleTargetCardPage();
     debug('issued-card page detected, waiting for card values…');
-    const numEl = await waitFor('span#cardNumber2', 25000);
+    let numEl = await waitFor('span#cardNumber2', 25000);
     if (!numEl) { log('ERROR: span#cardNumber2 never appeared'); return; }
+    // The element can exist before its text renders. Target pages reuse
+    // span#cardNumber2, so re-check for Target values while waiting —
+    // otherwise a slow-rendering Target page would be saved as Visa.
+    for (let i = 0; i < 40 && numEl && !numEl.innerText.trim(); i++) {
+      await sleep(250);
+      if (hasTargetCardValue()) return handleTargetCardPage();
+      numEl = document.querySelector('span#cardNumber2') || numEl;
+    }
     await sleep(1500); // let the values render
+    if (hasTargetCardValue()) return handleTargetCardPage();
     const cardNumber = numEl.innerText.trim();
+    if (!cardNumber) { log('ERROR: card number never rendered'); return; }
     const cvv = (document.querySelector('span#cvv2') || { innerText: '' }).innerText.trim();
     const valid = (document.querySelector('div.alignDiv') || { innerText: '' }).innerText.trim();
     const saved = await saveCollectedCard({ cardNumber, valid, cvv, type: 'visa' });
     if (!saved) return;
     if (saved.existing) {
-      log('card re-collected (already redeemed before):', saved.masked + saved.orderTag);
+      log('card re-collected (already redeemed before):', saved.masked);
       toast(`Card re-collected (already redeemed). Total: ${countCards()}.`, 7000);
     } else {
-      log('card saved (first redeem):', saved.masked + saved.orderTag);
+      log('card saved (first redeem):', saved.masked);
       toast(`Card saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
     }
   }
@@ -1128,10 +1006,10 @@
     const saved = await saveCollectedCard({ cardNumber, pin, balance, type: 'egift' });
     if (!saved) return;
     if (saved.existing) {
-      log('eGift re-collected (already redeemed before):', saved.masked + saved.orderTag);
+      log('eGift re-collected (already redeemed before):', saved.masked);
       toast(`eGift re-collected (already redeemed). Total: ${countCards()}.`, 7000);
     } else {
-      log('eGift saved (first redeem):', saved.masked + saved.orderTag);
+      log('eGift saved (first redeem):', saved.masked);
       toast(`eGift saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
     }
   }
@@ -1154,10 +1032,10 @@
     const saved = await saveCollectedCard({ cardNumber, pin: accessNumber, balance: amount, type: 'target' });
     if (!saved) return;
     if (saved.existing) {
-      log('Target giftcard re-collected (already redeemed before):', saved.masked + saved.orderTag);
+      log('Target giftcard re-collected (already redeemed before):', saved.masked);
       toast(`Target giftcard re-collected (already redeemed). Total: ${countCards()}.`, 7000);
     } else {
-      log('Target giftcard saved (first redeem):', saved.masked + saved.orderTag);
+      log('Target giftcard saved (first redeem):', saved.masked);
       toast(`Target giftcard saved (${countCards()} total). Use Tampermonkey menu -> "GC: Download card data (TSV)" when done.`, 7000);
     }
   }
@@ -1202,7 +1080,7 @@
   // hook window.open here too and retry a few times if nothing changes.
   async function routeCardOrForm() {
     installOpenHook();
-    writeProgress(resolveOrderForProgress(), 'activationspot');
+    writeProgress(currentProgressKey(), 'activationspot');
     capturedClaim = null;
     let deadline = Date.now() + 20000;
     let viewAttempts = 0;
@@ -1245,147 +1123,9 @@
       }
       await sleep(250);
     }
-    writeProgress(resolveOrderForProgress(), 'failed');
+    writeProgress(currentProgressKey(), 'failed');
     if (viewAttempts) log('WARNING: View my eGift click did not reveal card details');
     else log('WARNING: page shows neither card details, registration form, nor eGift view button');
-  }
-
-  // Safe URL description for logs: origin + path + param NAMES (never values).
-  function describeUrl(url) {
-    try {
-      const u = new URL(url);
-      const names = [...u.searchParams.keys()].join(',');
-      return u.origin + u.pathname + (names ? '?' + names : '');
-    } catch (e) { return '(unparseable)'; }
-  }
-
-  // Ask the tab that opened us (the giftcards.com tab) for the order number.
-  // The reliable cross-origin channel: referrer is origin-only across origins
-  // and claim URLs often redirect (defeating URL-derived keys).
-  // Resolves '' on timeout or when there is no live opener.
-  function requestOrderFromOpener(timeout = 2500) {
-    return new Promise((resolve) => {
-      let opener = null;
-      try { opener = window.opener; } catch (e) {}
-      let alive = false;
-      try { alive = !!opener && !opener.closed; } catch (e) {}
-      if (!alive) { debug('  opener: (none or closed)'); resolve(''); return; }
-      let done = false;
-      const finish = (val) => {
-        if (done) return; done = true;
-        clearTimeout(to); window.removeEventListener('message', onMsg);
-        resolve(val);
-      };
-      const to = setTimeout(() => finish(''), timeout);
-      const onMsg = (e) => {
-        if (e.data && e.data.type === 'gc-order' && e.data.order) {
-          debug('  via opener:', e.data.order);
-          finish(e.data.order);
-        }
-      };
-      window.addEventListener('message', onMsg);
-      try {
-        debug('  asking opener for order…');
-        opener.postMessage({ type: 'gc-whoami' }, '*');
-      } catch (e) { finish(''); }
-    });
-  }
-
-  // Where did this registration tab come from? Used to attach the order #.
-  async function resolveRegOrder() {
-    debug('resolving registration order for', describeUrl(location.href));
-    // 0. We opened this tab ourselves after a popup-block and tagged the URL.
-    try {
-      const p = new URL(location.href).searchParams.get('gc_order');
-      if (p) { debug('  via urlparam:', p); removePendingOrder(p); return { order: p, src: 'urlparam' }; }
-    } catch (e) {}
-    // 1. Ask the giftcards tab that opened us.
-    const viaOpener = await requestOrderFromOpener();
-    if (viaOpener) { removePendingOrder(viaOpener); return { order: viaOpener, src: 'opener' }; }
-    // 2. Site opened this tab natively: referrer is the giftcards page URL
-    //    (usually origin-only cross-origin — best effort).
-    try {
-      const ref = document.referrer || '';
-      const lid = lineItemIdFromUrl(ref);
-      debug('  referrer:', ref ? describeUrl(ref) : '(empty)', '| lineItemId:', lid || '(none)');
-      if (lid) {
-        const o = GM_getValue('gc_order_' + lid, '');
-        if (o) { debug('  via referrer:', o); removePendingOrder(o); return { order: o, src: 'referrer' }; }
-        debug('  no mapping stored for lineItemId', lid);
-      }
-    } catch (e) {}
-    // 3. We opened it after a popup-block: order stored under URL-derived keys.
-    const keys = orderKeysForUrl(location.href);
-    debug('  checking', keys.length, 'URL-derived keys…');
-    for (const k of keys) {
-      try {
-        const o = GM_getValue(k, '');
-        if (o) { debug('  via urlkey:', o); removePendingOrder(o); return { order: o, src: 'urlkey' }; }
-      } catch (e) {}
-    }
-    const pending = takePendingOrder(lineItemIdFromUrl(location.href));
-    if (pending) {
-      storeOrderForCurrentUrl(pending);
-      debug('  via pending queue:', pending);
-      return { order: pending, src: 'pending' };
-    }
-    debug('  no order found by any method');
-    return { order: '', src: 'none' };
-  }
-
-  // Where did this card page come from? Used to attach the order #.
-  async function resolveCardOrder() {
-    debug('resolving card order for', describeUrl(location.href));
-    // 0. Tagged URL (we opened this tab after a popup-block).
-    try {
-      const p = new URL(location.href).searchParams.get('gc_order');
-      if (p) { debug('  via urlparam:', p); removePendingOrder(p); return { order: p, src: 'urlparam' }; }
-    } catch (e) {}
-    // 1. Same-tab navigation from the registration form (no cross-tab race:
-    //    sessionStorage is per-tab).
-    try {
-      const s = sessionStorage.getItem('gc_order');
-      if (s) { debug('  via session:', s); removePendingOrder(s); return { order: s, src: 'session' }; }
-    } catch (e) {}
-    debug('  session: (empty)');
-    // 2. Ask the giftcards tab that opened us (opener survives same-tab nav).
-    const viaOpener = await requestOrderFromOpener();
-    if (viaOpener) { removePendingOrder(viaOpener); return { order: viaOpener, src: 'opener' }; }
-    // 3. Referrer carries the giftcards URL (same-tab claim navigation).
-    try {
-      const ref = document.referrer || '';
-      const lid = lineItemIdFromUrl(ref);
-      debug('  referrer:', ref ? describeUrl(ref) : '(empty)', '| lineItemId:', lid || '(none)');
-      if (lid) {
-        const o = GM_getValue('gc_order_' + lid, '');
-        if (o) { debug('  via referrer:', o); removePendingOrder(o); return { order: o, src: 'referrer' }; }
-        debug('  no mapping stored for lineItemId', lid);
-      }
-    } catch (e) {}
-    // 4. Giftcards tab stored it under keys derived from this page's own URL
-    //    (already-redeemed cards opened directly by the claim click).
-    const keys = orderKeysForUrl(location.href);
-    debug('  checking', keys.length, 'URL-derived keys…');
-    for (const k of keys) {
-      try {
-        const o = GM_getValue(k, '');
-        if (o) { debug('  via urlkey:', o); removePendingOrder(o); return { order: o, src: 'urlkey' }; }
-      } catch (e) {}
-    }
-    // 5. Best effort: order number printed on the card page itself.
-    try {
-      const m = (document.body ? document.body.innerText : '').match(/Order\s*Number\s*:\s*([\d-]+)/i);
-      if (m) { const o = m[1].trim(); debug('  via page text:', o); removePendingOrder(o); return { order: o, src: 'page' }; }
-    } catch (e) {}
-    // 6. Pending queue from Gmail/giftcards tab (noopener child tabs).
-    const pending = takePendingOrder(lineItemIdFromUrl(location.href));
-    if (pending) {
-      storeOrderForCurrentUrl(pending);
-      debug('  via pending queue:', pending);
-      return { order: pending, src: 'pending' };
-    }
-    debug('  no order found by any method');
-    return { order: '', src: 'none' };
   }
 
   /* ---------------- collect / download ---------------- */
@@ -1404,11 +1144,11 @@
   }
 
   function buildTsv(rows) {
-    const header = 'order_number\tcard_number\tvalid_thru\tcvv\tpin\tredeemed_at\tcollected_at\tstatus\tbalance\ttype';
+    const header = 'type\tcard_number\tvalid_thru\tcvv\tpin\tredeemed_at\tcollected_at\tstatus\tbalance';
     const lines = rows.map((r) =>
-      [r.order || '', r.cardNumber || '', r.valid || '', r.cvv || '', r.pin || '',
+      [r.type || 'visa', r.cardNumber || '', r.valid || '', r.cvv || '', r.pin || '',
        r.redeemedAt || '', r.collectedAt || '', r.status || '',
-       r.balance || '', r.type || 'visa'].join('\t')
+       r.balance || ''].join('\t')
     );
     return header + '\n' + lines.join('\n');
   }
@@ -1460,14 +1200,14 @@
     } else {
       const table = mkEl('table', null, 'width:100%;border-collapse:collapse;font-size:12px;');
       const head = mkEl('tr');
-      ['Order #', 'Card number', 'Valid thru', 'CVV', 'PIN', 'Redeemed at', 'Collected at', 'Status', 'Balance', 'Type'].forEach((t) =>
+      ['Type', 'Card number', 'Valid thru', 'CVV', 'PIN', 'Redeemed at', 'Collected at', 'Status', 'Balance'].forEach((t) =>
         head.appendChild(mkEl('th', t, 'text-align:left;padding:6px 8px;border-bottom:2px solid #ddd;white-space:nowrap;'))
       );
       table.appendChild(head);
       for (const r of rows) {
         const tr = mkEl('tr');
         [
-          r.order || '—',
+          r.type || 'visa',
           r.cardNumber || '',
           r.valid || '',
           r.cvv || '',
@@ -1476,7 +1216,6 @@
           fmtTs(r.collectedAt),
           r.status || '',
           r.balance || '',
-          r.type || 'visa',
         ].forEach((c) =>
           tr.appendChild(mkEl('td', c, 'padding:6px 8px;border-bottom:1px solid #eee;white-space:nowrap;'))
         );

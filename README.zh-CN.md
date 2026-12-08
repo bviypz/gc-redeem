@@ -25,7 +25,7 @@
 1. 打开包含 "Redeem now" 链接的 Gmail 邮件。
 2. Tampermonkey 菜单 → **GC: Settings** —— 填写一次注册资料（姓名、地址、
    邮箱……）。仅保存在本机浏览器的 Tampermonkey 中。
-3. Tampermonkey 菜单 → **GC: Redeem all gift cards** —— 打开所有兑换链接，
+3. Tampermonkey 菜单 → **GC: Redeem all gift cards** —— 逐个打开兑换链接，
    在每个页面填写邮箱和注册表单，停在 reCAPTCHA 处。**你**在每个标签页手动
    完成验证：勾选 **I'm not a robot**，然后点击 **Submit**：
 
@@ -34,12 +34,12 @@
    提交后脚本会自动检测发放的卡片并保存卡号。
 4. 每张发放的卡号都会自动保存。Tampermonkey 菜单 →
    **GC: View collected cards** 查看，或 **GC: Download card data (TSV)**
-   导出（字段：`order_number, card_number, valid_thru, cvv, redeemed_at,
-   collected_at, status`）。
+   导出（字段：`type, card_number, valid_thru, cvv, pin, redeemed_at,
+   collected_at, status, balance`）。
 
 已兑换过的卡会被直接处理：claim 会直接跳到卡片详情页并直接抓取。兑换成功
-后，giftcards.com 标签页会在订单号交接完成后自动关闭（debug 模式下不会
-自动关闭）。
+后，giftcards.com 标签页会自动关闭（debug 模式下不会自动关闭）。
+链接始终逐个兑换。
 
 ## 安装（首次）
 

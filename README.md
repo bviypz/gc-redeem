@@ -28,7 +28,7 @@ and collects the issued card numbers into a TSV file.
 1. Open the Gmail message containing your "Redeem now" links.
 2. Tampermonkey menu → **GC: Settings** — fill in the registration profile once
    (name, address, email…). Stored only in Tampermonkey on your browser.
-3. Tampermonkey menu → **GC: Redeem all gift cards** — opens every redeem link,
+3. Tampermonkey menu → **GC: Redeem all gift cards** — opens redeem links one by one,
    fills the email + registration form on each, and stops at the reCAPTCHA.
    **You** solve it manually on each tab: tick the **I'm not a robot**
    checkbox, then click **Submit**:
@@ -39,13 +39,13 @@ and collects the issued card numbers into a TSV file.
    automatically.
 4. Each issued card number is saved automatically. Tampermonkey menu →
    **GC: View collected cards** to review, or **GC: Download card data (TSV)**
-   to export (`order_number, card_number, valid_thru, cvv, redeemed_at,
-   collected_at, status`).
+   to export (`type, card_number, valid_thru, cvv, pin, redeemed_at,
+   collected_at, status, balance`).
 
 Already-redeemed cards are handled: claiming goes straight to the card detail
 page and the card is scraped directly. After a successful claim the
-giftcards.com tab closes itself once the order number has been handed off
-(never in debug mode).
+giftcards.com tab closes itself after a successful claim
+(never in debug mode). Links are always redeemed one by one.
 
 ## Install (first time)
 
